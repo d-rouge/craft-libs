@@ -33,7 +33,7 @@ pub struct DecodeInfo {
 }
 
 fn first_directory(bytes: &[u8], max_pixels: u64) -> Result<(craft_tiff::Ifd, craft_tiff::image::ImageInfo), Error> {
-    let (tiff, complete) = craft_tiff::Tiff::parse_with_status(bytes, &Default::default()).map_err(|e| Error::Malformed(e.to_string()))?;
+    let (tiff, complete) = craft_tiff::Tiff::parse_for_pixel_preflight(bytes, &Default::default()).map_err(|e| Error::Malformed(e.to_string()))?;
     if !complete {
         return Err(Error::Malformed("truncated TIFF".into()));
     }
@@ -87,6 +87,46 @@ pub fn header(bytes: &[u8], max_pixels: u64) -> Result<(u32, u32, u16), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use craft_tiff::{ByteOrder, Ifd, IfdBuilder, ImageData, Tiff, TiffWriter, Value, tags};
+
+    #[test]
+    fn pixel_preflight_accepts_skipped_child_next_links() {
+        let child = IfdBuilder::new().with(tags::MAKE, Value::Ascii("Camera".into()));
+        let mut image = IfdBuilder::new()
+            .with(tags::IMAGE_WIDTH, Value::Long(vec![2]))
+            .with(tags::IMAGE_LENGTH, Value::Long(vec![3]))
+            .with(tags::BITS_PER_SAMPLE, Value::Short(vec![8]));
+        image.set_image(ImageData::Strips { rows_per_strip: 3, strips: vec![vec![0; 6]] });
+        image.set_child(tags::EXIF_IFD, child.clone());
+        image.add_sub_ifd(child.clone());
+        let mut bytes = TiffWriter::new(ByteOrder::Little, false).write(&[image, child]).unwrap();
+        let (parsed, complete) = Tiff::parse_with_status(&bytes, &Default::default()).unwrap();
+        assert!(complete);
+        let first = &parsed.ifds[0];
+        let next_pointer = |ifd: &Ifd| ifd.offset as usize + 2 + 12 * ifd.entries.len();
+        let first_next = next_pointer(first);
+        // Leave the second IFD in the file so only the child next link can refer to it.
+        bytes[first_next..first_next + 4].fill(0);
+        let expected_header = header(&bytes, 6).unwrap();
+        let expected_info = decode_info(&bytes, 6).unwrap();
+
+        for child in [&first.sub_ifds[0], first.exif.as_deref().unwrap()] {
+            let mut linked = bytes.clone();
+            let next = next_pointer(child);
+            linked[next..next + 4].copy_from_slice(&(parsed.ifds[1].offset as u32).to_le_bytes());
+            assert!(!Tiff::parse_with_status(&linked, &Default::default()).unwrap().1);
+            assert_eq!(header(&linked, 6).unwrap(), expected_header);
+            assert_eq!(decode_info(&linked, 6).unwrap(), expected_info);
+        }
+
+        for pointer in [first_next, first.get(tags::EXIF_IFD).unwrap().offset as usize] {
+            let mut truncated = bytes.clone();
+            truncated[pointer..pointer + 4].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+            assert!(matches!(header(&truncated, 6), Err(Error::Malformed(_))));
+            assert!(matches!(decode_info(&truncated, 6), Err(Error::Malformed(_))));
+        }
+    }
+
     #[test]
     fn reads_first_directory_and_enforces_limits_and_bounds() {
         let mut out = std::io::Cursor::new(Vec::new());

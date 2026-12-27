@@ -466,7 +466,16 @@ impl Tiff {
     /// The parsed value retains the reader's best-effort behavior. `complete` is false when an
     /// IFD, entry value, pointer target, or IFD-chain link could not be fully inspected.
     pub fn parse_with_status(data: &[u8], opts: &ParseOptions) -> Result<(Tiff, bool)> {
-        reader::parse_with_status(data, opts)
+        let (tiff, status) = reader::parse_with_status(data, opts)?;
+        Ok((tiff, status.complete && !status.skipped_child_next))
+    }
+    /// Parse directories for pixel preflight and report whether their read completed.
+    ///
+    /// Like [`Self::parse_with_status`], this reports unreadable directories, entries, and links.
+    /// A nonzero next pointer read from a child IFD is permitted because preflight skips its target.
+    pub fn parse_for_pixel_preflight(data: &[u8], opts: &ParseOptions) -> Result<(Tiff, bool)> {
+        let (tiff, status) = reader::parse_with_status(data, opts)?;
+        Ok((tiff, status.complete))
     }
     /// Header check only: returns the byte order and BigTIFF flag.
     pub fn sniff(data: &[u8]) -> Option<(ByteOrder, bool)> {

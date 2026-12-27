@@ -1195,16 +1195,35 @@ fn merge_xmp_value(preferred: &XmpValue, fallback: &XmpValue) -> XmpValue {
     }
 }
 
+/// Why a standard XMP packet's Extended XMP link is invalid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ExtendedXmpReferenceError {
+    RepeatedReference,
+    InvalidGuid,
+}
+
+impl std::fmt::Display for ExtendedXmpReferenceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::RepeatedReference => "XMP HasExtendedXMP reference must occur exactly once",
+            Self::InvalidGuid => "XMP HasExtendedXMP reference must be 32 hexadecimal characters",
+        })
+    }
+}
+
+impl std::error::Error for ExtendedXmpReferenceError {}
+
 /// The GUID a standard packet's `xmpNote:HasExtendedXMP` names, upper-cased; `Ok(None)` without
 /// one. Only the XMP Note namespace counts (a foreign `HasExtendedXMP` is not a link), and the
 /// property must occur once, as 32 hexadecimal digits.
-pub fn extended_xmp_reference(data: &XmpData) -> Result<Option<String>, String> {
+pub fn extended_xmp_reference(data: &XmpData) -> Result<Option<String>, ExtendedXmpReferenceError> {
     let Some(values) = data.properties.get("xmpNote:HasExtendedXMP") else { return Ok(None) };
     let [value] = values.as_slice() else {
-        return Err("XMP HasExtendedXMP reference must occur exactly once".into());
+        return Err(ExtendedXmpReferenceError::RepeatedReference);
     };
     if value.len() != 32 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err("XMP HasExtendedXMP reference must be 32 hexadecimal characters".into());
+        return Err(ExtendedXmpReferenceError::InvalidGuid);
     }
     Ok(Some(value.to_ascii_uppercase()))
 }

@@ -176,7 +176,12 @@ pub(crate) fn parse(data: &[u8], opts: &ParseOptions) -> Result<Tiff> {
     parse_with_status(data, opts).map(|(tiff, _)| tiff)
 }
 
-pub(crate) fn parse_with_status(data: &[u8], opts: &ParseOptions) -> Result<(Tiff, bool)> {
+pub(crate) struct ReadStatus {
+    pub(crate) complete: bool,
+    pub(crate) skipped_child_next: bool,
+}
+
+pub(crate) fn parse_with_status(data: &[u8], opts: &ParseOptions) -> Result<(Tiff, ReadStatus)> {
     let (order, big, first) = header_with(data, opts.accept_raw_magic)?;
     let mut ctx = Ctx::new(data, order, big, opts);
     let mut ifds = Vec::new();
@@ -206,7 +211,7 @@ pub(crate) fn parse_with_status(data: &[u8], opts: &ParseOptions) -> Result<(Tif
     if ifds.is_empty() {
         return Err(TiffError::Invalid("no IFDs".into()));
     }
-    Ok((Tiff { order, bigtiff: big, ifds }, ctx.complete))
+    Ok((Tiff { order, bigtiff: big, ifds }, ReadStatus { complete: ctx.complete, skipped_child_next: ctx.skipped_child_next }))
 }
 
 /// Parse one IFD at absolute `offset` whose value offsets (and child IFD pointers) are relative to
@@ -234,8 +239,10 @@ struct Ctx<'a> {
     parsed: HashMap<(u64, u64, usize), Parsed>,
     budget: u64,
     entries_total: usize,
-    /// False once an IFD, entry, pointer target or chain link could not be fully inspected.
+    /// False when there was a read failure, or limits or options prevented reading a directory or entry.
     complete: bool,
+    /// Child next pointers are read, but their targets are outside the child walk.
+    skipped_child_next: bool,
 }
 
 /// What parsing one IFD and its children used up: a copy of it is charged the same.
@@ -256,7 +263,19 @@ struct Parsed {
 impl<'a> Ctx<'a> {
     fn new(data: &'a [u8], order: ByteOrder, big: bool, opts: &'a ParseOptions) -> Self {
         let budget = opts.budget_for(data.len());
-        Self { data, order, big, opts, ancestors: Vec::new(), visits: 0, parsed: HashMap::new(), budget, entries_total: 0, complete: true }
+        Self {
+            data,
+            order,
+            big,
+            opts,
+            ancestors: Vec::new(),
+            visits: 0,
+            parsed: HashMap::new(),
+            budget,
+            entries_total: 0,
+            complete: true,
+            skipped_child_next: false,
+        }
     }
 
     fn read_off(&self, pos: usize) -> Option<u64> {
@@ -371,9 +390,7 @@ impl<'a> Ctx<'a> {
             for o in offs {
                 match base.checked_add(o).and_then(|abs| self.ifd(abs, base, depth + 1).ok()) {
                     Some((sub, next)) => {
-                        if next != 0 {
-                            self.complete = false;
-                        }
+                        self.skipped_child_next |= next != 0;
                         ifd.sub_ifds.push(sub);
                     }
                     None => self.complete = false,
@@ -403,9 +420,7 @@ impl<'a> Ctx<'a> {
         let parsed = value.get_u64(0).and_then(|offset| base.checked_add(offset)).and_then(|offset| self.ifd(offset, base, depth + 1).ok());
         match parsed {
             Some((child, next)) => {
-                if next != 0 {
-                    self.complete = false;
-                }
+                self.skipped_child_next |= next != 0;
                 Some(Box::new(child))
             }
             None => {
