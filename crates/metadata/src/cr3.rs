@@ -469,15 +469,23 @@ fn trak(bytes: &[u8], t: &BoxRef, budget: &mut usize) -> Option<Cr3Track> {
 }
 
 fn sample_entry(bytes: &[u8], e: &BoxRef, budget: &mut usize) -> Cr3TrackKind {
+    read_sample_entry(bytes, e, budget, |bytes, from, to, budget| Ok(boxes(bytes, from, to, budget))).unwrap_or(Cr3TrackKind::Other(e.kind))
+}
+
+fn read_sample_entry(
+    bytes: &[u8],
+    e: &BoxRef,
+    budget: &mut usize,
+    walk_boxes: impl Fn(&[u8], usize, usize, &mut usize) -> Result<Vec<BoxRef>, &'static str>,
+) -> Result<Cr3TrackKind, &'static str> {
     if &e.kind != b"CRAW" {
-        return Cr3TrackKind::Other(e.kind);
+        return Ok(Cr3TrackKind::Other(e.kind));
     }
-    let Some(body) = bytes.get(e.body..e.end) else { return Cr3TrackKind::Other(e.kind) };
-    let (Some(width), Some(height)) = (be16(body, 24), be16(body, 26)) else {
-        return Cr3TrackKind::Other(e.kind);
-    };
+    let body = bytes.get(e.body..e.end).ok_or("truncated CRAW sample entry")?;
+    let width = be16(body, 24).ok_or("truncated CRAW sample entry")?;
+    let height = be16(body, 26).ok_or("truncated CRAW sample entry")?;
     let (mut cmp1, mut iad1, mut rendered) = (None, None, None);
-    for c in boxes(bytes, e.body.saturating_add(CRAW_CHILDREN_AT), e.end, budget) {
+    for c in walk_boxes(bytes, e.body.saturating_add(CRAW_CHILDREN_AT), e.end, budget)? {
         match &c.kind {
             b"JPEG" => rendered = Some(Cr3TrackKind::Jpeg),
             // HDR-capable cameras also put an HEVC preview in a CRAW entry,
@@ -485,7 +493,7 @@ fn sample_entry(bytes: &[u8], e: &BoxRef, budget: &mut usize) -> Cr3TrackKind {
             b"HEVC" => rendered = Some(Cr3TrackKind::Other(c.kind)),
             b"CMP1" => cmp1 = Some((c.body, c.end - c.body)),
             b"CDI1" => {
-                for area in boxes(bytes, c.body.saturating_add(4), c.end, budget) {
+                for area in walk_boxes(bytes, c.body.saturating_add(4), c.end, budget)? {
                     if &area.kind == b"IAD1" {
                         iad1 = Some((area.body, area.end - area.body));
                     }
@@ -500,9 +508,9 @@ fn sample_entry(bytes: &[u8], e: &BoxRef, budget: &mut usize) -> Cr3TrackKind {
     if cmp1.is_none()
         && let Some(kind) = rendered
     {
-        return kind;
+        return Ok(kind);
     }
-    Cr3TrackKind::Raw { width, height, cmp1, iad1 }
+    Ok(Cr3TrackKind::Raw { width, height, cmp1, iad1 })
 }
 
 /// Every sample byte range of a `trak` box, strictly, for complete metadata inventories.
@@ -544,7 +552,7 @@ pub(crate) fn trak_samples(bytes: &[u8], t: &BoxRef, budget: &mut usize) -> Resu
                 if entries.len() != 1 {
                     return Err("track sample description must have one entry");
                 }
-                kind = Some(sample_entry(bytes, entry, budget));
+                kind = Some(read_sample_entry(bytes, entry, budget, checked_boxes)?);
             }
             b"stsc" => {
                 let count = be32(body, 4).ok_or("truncated stsc")? as usize;
@@ -646,6 +654,9 @@ pub(crate) fn trak_samples(bytes: &[u8], t: &BoxRef, budget: &mut usize) -> Resu
         }
         let last_chunk = next_first.saturating_sub(1).min(offsets.len());
         for chunk in first_chunk..=last_chunk {
+            if per_chunk > count - sample_index {
+                return Err("more samples mapped than sized");
+            }
             let mut offset = offsets.get(chunk - 1).copied().ok_or("chunk offset missing")?;
             for _ in 0..per_chunk {
                 let size = match &sizes {
@@ -765,14 +776,15 @@ mod tests {
         co64.extend(offset.to_be_bytes());
         let stsc = [1u32, 1, 1, 1].into_iter().flat_map(u32::to_be_bytes).collect::<Vec<_>>();
         let offsets = if table == b"stco" { full(b"stco", payload) } else { full(b"co64", if table == b"co64" { payload } else { &co64 }) };
-        let stbl = [
+        sample_table_track(&[
             full(b"stsd", &stsd),
             full(b"stsc", if table == b"stsc" { payload } else { &stsc }),
             full(b"stsz", if table == b"stsz" { payload } else { &stsz }),
             offsets,
-        ]
-        .concat();
-        bx(b"trak", &bx(b"mdia", &bx(b"minf", &bx(b"stbl", &stbl))))
+        ])
+    }
+    fn sample_table_track(tables: &[Vec<u8>]) -> Vec<u8> {
+        bx(b"trak", &bx(b"mdia", &bx(b"minf", &bx(b"stbl", &tables.concat()))))
     }
     fn tiff_with(tag: u16, v: craft_tiff::Value) -> Vec<u8> {
         let b = craft_tiff::IfdBuilder::new().with(tag, v);
@@ -794,6 +806,39 @@ mod tests {
         file.extend(uuid(&XMP_UUID, b"<x:xmpmeta/>"));
         file.resize(payload_at as usize + 64, 0);
         file
+    }
+
+    #[test]
+    fn strict_track_rejects_a_truncated_craw_child() {
+        let mut jpeg_child = bx(b"JPEG", &[0]);
+        jpeg_child.truncate(jpeg_child.len() - 1);
+        let bytes = trak(craw(16, 16, &jpeg_child), 0, 4);
+        let mut budget = MAX_BOXES;
+        let top = checked_boxes(&bytes, 0, bytes.len(), &mut budget).unwrap();
+        assert!(matches!(super::trak(&bytes, &top[0], &mut budget).unwrap().kind, Cr3TrackKind::Raw { .. }));
+        assert!(trak_samples(&bytes, &top[0], &mut budget).is_err());
+    }
+
+    #[test]
+    fn strict_track_rejects_more_mapped_samples_than_declared() {
+        let jpeg = [0xff, 0xd8, 0xff, 0xd9];
+        let media = bx(b"mdat", &jpeg);
+        let entry = craw(16, 16, &bx(b"JPEG", &[]));
+        let stsd = [1u32.to_be_bytes().as_slice(), &entry].concat();
+        let stsz = [jpeg.len() as u32, 1].map(u32::to_be_bytes).concat();
+        let stco = [1u32, 8].map(u32::to_be_bytes).concat();
+        let read = |per_chunk| {
+            let stsc = [1u32, 1, per_chunk, 1].map(u32::to_be_bytes).concat();
+            let track = sample_table_track(&[full(b"stsd", &stsd), full(b"stsc", &stsc), full(b"stsz", &stsz), full(b"stco", &stco)]);
+            let bytes = [media.as_slice(), &track].concat();
+            let mut budget = MAX_BOXES;
+            let top = checked_boxes(&bytes, 0, bytes.len(), &mut budget).unwrap();
+            trak_samples(&bytes, &top[1], &mut budget)
+        };
+
+        let Ok(track) = read(1) else { panic!("valid constant-size sample mapping was refused") };
+        assert_eq!(track.samples, vec![(8, media.len())]);
+        assert_eq!(read(2).err(), Some("more samples mapped than sized"));
     }
 
     #[test]
